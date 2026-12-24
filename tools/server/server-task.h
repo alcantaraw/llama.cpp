@@ -220,6 +220,9 @@ struct server_task {
         int32_t                  column = 0;
         // if set, embeddings is [q | k], and the output is instead the scaled dot product of q[pointer] and k[marker]
         int32_t                  pointer = -1;
+        // if cosine_scale > 0, the output is L2-normalized cosine(q, k) * cosine_scale + cosine_bias
+        float                    cosine_scale = 0.0f;
+        float                    cosine_bias  = 0.0f;
         // if set, the prompt must be the only sequence of its batch
         bool                     no_batching = false;
 
