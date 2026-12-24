@@ -242,6 +242,25 @@ void server_decision_context::init(const llama_model * model) {
         }
         token_marker  = toks[0];
         n_options_max = 255;
+    } else if (model_type == COMMON_DECISION_TYPE_VIDEOJEV) {
+        const auto toks_marker = common_tokenize(vocab, "<|option_end|>", false, true);
+        if (toks_marker.size() != 1) {
+            throw std::runtime_error("decision model has no <|option_end|> token");
+        }
+        token_marker = toks_marker[0];
+        const auto toks_pointer = common_tokenize(vocab, "<|decide|>", false, true);
+        if (toks_pointer.size() != 1) {
+            throw std::runtime_error("decision model has no <|decide|> token");
+        }
+        token_pointer = toks_pointer[0];
+        const std::string scale_str = decision_meta_str(model, prefix + "logit_scale");
+        cosine_scale = scale_str.empty() ? 10.0f : std::strtof(scale_str.c_str(), nullptr);
+        if (cosine_scale <= 0.0f) {
+            throw std::runtime_error("decision model has no valid logit_scale");
+        }
+        const std::string bias_str = decision_meta_str(model, prefix + "bias");
+        cosine_bias = bias_str.empty() ? 0.0f : std::strtof(bias_str.c_str(), nullptr);
+        n_options_max = 4096;
     } else if (model_type == COMMON_DECISION_TYPE_LAYA) {
         token_marker = llama_vocab_mask(vocab);
         token_sep    = llama_vocab_sep(vocab);
@@ -496,7 +515,7 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
             if (is_h2o && (!criteria.is_array() || criteria.empty())) {
                 throw err("\"criteria\" must be a non-empty array");
             }
-            const size_t max_levels = is_nemotron ? n_options_max : 10;
+            const size_t max_levels = (is_nemotron || type == COMMON_DECISION_TYPE_VIDEOJEV) ? n_options_max : 10;
             if (!is_h2o && (!criteria.is_array() || criteria.size() < 2 || criteria.size() > max_levels)) {
                 throw err(string_format("\"criteria\" must be an array of 2 to %zu levels", max_levels));
             }
@@ -766,6 +785,13 @@ json server_decision_context::parse_state(const json & body, std::vector<raw_buf
             } else if (part.is_object() && json_value(part, "type", std::string()) == "input_audio" && part.contains("input_audio")) {
                 const json input_audio = json_value(part, "input_audio", json::object());
                 decision_load_audio(input_audio.contains("data") ? input_audio.at("data") : json_value(input_audio, "url", json()), files, max_files);
+            } else if (type == COMMON_DECISION_TYPE_VIDEOJEV && part.is_object() && json_value(part, "type", std::string()) == "input_video" && part.contains("input_video")) {
+                const json & input_video = part.at("input_video");
+                decision_load_image(input_video.is_object() && input_video.contains("data") ? input_video.at("data") :
+                                    input_video.is_object() && input_video.contains("url")  ? input_video.at("url")  : input_video, files, max_files);
+            } else if (type == COMMON_DECISION_TYPE_VIDEOJEV && part.is_object() && json_value(part, "type", std::string()) == "video_url" && part.contains("video_url")) {
+                const json & video_url = part.at("video_url");
+                decision_load_image(video_url.is_object() && video_url.contains("url") ? video_url.at("url") : video_url, files, max_files);
             } else if (is_lfm3_d1() && part.is_object() && json_value(part, "type", std::string()) == "video_url" && part.contains("video_url")) {
                 const json & video_url = part.at("video_url");
                 decision_load_image(video_url.is_object() && video_url.contains("url") ? video_url.at("url") : video_url, files, max_files);
@@ -1795,6 +1821,33 @@ void server_decision_context::fill_task(
         decision_load_audio(audio.contains("data") ? audio.at("data") : json(), media, is_lfm3_d1() ? DECISION_MAX_MEDIA_D1 : DECISION_MAX_IMAGES);
     }
 
+    if (type == COMMON_DECISION_TYPE_VIDEOJEV) {
+        if (!media.empty()) {
+            mtmd_helper_init_opt opt = init_opt;
+            opt.video_params.no_soundtrack = true;
+            task.tokens = process_mtmd_prompt(mctx, prompt, media, opt);
+        } else {
+            task.tokens = server_tokens(common_tokenize(vocab, prompt, false, true), false);
+        }
+        for (size_t i = 0; i < task.tokens.size(); i++) {
+            const llama_token tok = task.tokens[i];
+            if (tok == token_marker) {
+                task.decision.markers.push_back((int32_t) i);
+            } else if (tok == token_pointer) {
+                task.decision.pointer = (int32_t) i;
+            }
+        }
+        if (task.decision.markers.size() != question.options.size()) {
+            throw std::runtime_error("unexpected layout of the decision prompt");
+        }
+        if (task.decision.pointer < 0) {
+            throw std::runtime_error("decision prompt missing pointer token");
+        }
+        task.decision.cosine_scale = cosine_scale;
+        task.decision.cosine_bias  = cosine_bias;
+        return;
+    }
+
     if (type == COMMON_DECISION_TYPE_OPENJEV || type == COMMON_DECISION_TYPE_GRANITE_SWITCH || type == COMMON_DECISION_TYPE_LEV || type == COMMON_DECISION_TYPE_NIMBLE || type == COMMON_DECISION_TYPE_PPLX_DECIDER || type == COMMON_DECISION_TYPE_VLLM_D3 ||
         type == COMMON_DECISION_TYPE_H2O_LIGHTNING) {
         // lev reads the ratings of a noul question at its first labels, not at the digits
@@ -2755,6 +2808,13 @@ json server_decision_context::format_answer(const server_decision_question & que
             for (size_t i = 0; i < n; i++) {
                 logits[i] += score_bias.at(n)[i];
             }
+        }
+        if (type == COMMON_DECISION_TYPE_VIDEOJEV && question.type == SERVER_DECISION_QUESTION_SCORE) {
+            for (size_t i = 0; i < n; i++) {
+                const double sig = 1.0 / (1.0 + std::exp(-logits[i]));
+                probs[v == 0 ? i : n - 1 - i] += sig / scores.size();
+            }
+            continue;
         }
         const double logit_max = *std::max_element(logits.begin(), logits.end());
         std::vector<double> p(n);

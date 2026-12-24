@@ -615,6 +615,9 @@ struct server_slot {
         if (task->type == SERVER_TASK_TYPE_DECISION && !llama_get_causal_attn(ctx_tgt)) {
             return false;
         }
+        if (task->type == SERVER_TASK_TYPE_DECISION) {
+            return true;
+        }
         // MTP supports splitting - uses task->need_embd() not need_embd()
         if (!task->need_embd()) {
             return true;
@@ -2898,11 +2901,27 @@ private:
                     res->scores.push_back(embd[decision.column]);
                     continue;
                 }
-                float dot = 0.0f;
-                for (int32_t i = 0; i < n_pointer; i++) {
-                    dot += embd_q[i] * embd[n_pointer + i];
+                if (decision.cosine_scale > 0.0f) {
+                    float dot    = 0.0f;
+                    float norm_q = 0.0f;
+                    float norm_k = 0.0f;
+                    for (int32_t i = 0; i < n_pointer; i++) {
+                        const float q = embd_q[i];
+                        const float k = embd[n_pointer + i];
+                        dot    += q * k;
+                        norm_q += q * q;
+                        norm_k += k * k;
+                    }
+                    const float denom = sqrtf(norm_q) * sqrtf(norm_k);
+                    const float cos_sim = denom > 0.0f ? dot / denom : 0.0f;
+                    res->scores.push_back(cos_sim * decision.cosine_scale + decision.cosine_bias);
+                } else {
+                    float dot = 0.0f;
+                    for (int32_t i = 0; i < n_pointer; i++) {
+                        dot += embd_q[i] * embd[n_pointer + i];
+                    }
+                    res->scores.push_back(dot / sqrtf((float) n_pointer));
                 }
-                res->scores.push_back(dot / sqrtf((float) n_pointer));
             }
         }
 

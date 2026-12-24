@@ -69,6 +69,7 @@ struct server_decision_context {
             case COMMON_DECISION_TYPE_VLLM_DECISION2:
             case COMMON_DECISION_TYPE_LFM2_D1:
             case COMMON_DECISION_TYPE_H2O_LIGHTNING:
+            case COMMON_DECISION_TYPE_VIDEOJEV:
                 return true;
             default:
                 return false;
@@ -98,6 +99,7 @@ struct server_decision_context {
             case COMMON_DECISION_TYPE_LFM3_D1:
             case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
             case COMMON_DECISION_TYPE_CLEF_OMNI:
+            case COMMON_DECISION_TYPE_VIDEOJEV:
                 return true;
             default:
                 return false;
@@ -188,8 +190,11 @@ private:
     std::vector<llama_token> labels;
     std::vector<std::string> label_texts; // only if the label of an option is given to the template
 
-    // LAYA, KEV
+    // LAYA, KEV, VIDEOJEV
     llama_token token_marker      = LLAMA_TOKEN_NULL;
+    llama_token token_pointer     = LLAMA_TOKEN_NULL;
+    float       cosine_scale      = 0.0f;
+    float       cosine_bias       = 0.0f;
     llama_token token_sep         = LLAMA_TOKEN_NULL;
     std::string text_marker;
     size_t      max_head_tokens   = 0; // question + options
